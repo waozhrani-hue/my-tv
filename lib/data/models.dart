@@ -10,9 +10,13 @@ enum SourceKind {
   xtream,
 }
 
-/// Whether an item is a live channel or an on-demand title. Live items have no
-/// meaningful duration, so the player hides the seek bar for them.
-enum MediaKind { live, movie }
+/// What a catalog entry is. Live items have no meaningful duration, so the
+/// player hides the seek bar for them.
+///
+/// [series] is the odd one out: it is a folder, not something to play. It
+/// carries no URL, so [MediaItem.isPlayable] is false for it, and opening one
+/// fetches its seasons. The [episode]s inside behave like films.
+enum MediaKind { live, movie, series, episode }
 
 /// How the browse screen lays items out. Channels read better as a dense list,
 /// films as posters, but which one is wanted differs per person and per
@@ -270,6 +274,7 @@ class Catalog {
   const Catalog({
     this.live = const [],
     this.movies = const [],
+    this.series = const [],
     this.epgUrl,
     this.fetchedAt,
   });
@@ -277,18 +282,32 @@ class Catalog {
   final List<MediaItem> live;
   final List<MediaItem> movies;
 
+  /// Series entries only — the folders. Their episodes are fetched when one is
+  /// opened: a provider with thousands of series holds far more episodes than
+  /// channels and films together, and nobody browses more than a few.
+  final List<MediaItem> series;
+
   /// Guide URL advertised by the playlist (`url-tvg`) or configured by hand.
   final String? epgUrl;
   final DateTime? fetchedAt;
 
-  bool get isEmpty => live.isEmpty && movies.isEmpty;
-  int get total => live.length + movies.length;
+  bool get isEmpty => live.isEmpty && movies.isEmpty && series.isEmpty;
+  int get total => live.length + movies.length + series.length;
+
+  /// The entries of one kind. An episode belongs to no catalog list of its
+  /// own — it is reached through its series — so it reads as empty here.
+  List<MediaItem> of(MediaKind kind) => switch (kind) {
+    MediaKind.live => live,
+    MediaKind.movie => movies,
+    MediaKind.series => series,
+    MediaKind.episode => const [],
+  };
 
   /// Distinct group names in playlist order, for the category sidebar.
   List<String> groupsOf(MediaKind kind) {
     final seen = <String>{};
     final out = <String>[];
-    for (final item in kind == MediaKind.live ? live : movies) {
+    for (final item in of(kind)) {
       final g = (item.group ?? '').trim();
       if (g.isEmpty || !seen.add(g)) continue;
       out.add(g);
@@ -300,6 +319,7 @@ class Catalog {
   Map<String, dynamic> toJson() => {
     'live': live.map((e) => e.toJson()).toList(),
     'movies': movies.map((e) => e.toJson()).toList(),
+    'series': series.map((e) => e.toJson()).toList(),
     'epgUrl': epgUrl,
     'fetchedAt': fetchedAt?.toIso8601String(),
   };
@@ -313,10 +333,56 @@ class Catalog {
     return Catalog(
       live: read('live'),
       movies: read('movies'),
+      // Absent from catalogs written before series existed, which read as an
+      // empty list rather than failing the whole file.
+      series: read('series'),
       epgUrl: json['epgUrl'] as String?,
       fetchedAt: DateTime.tryParse(json['fetchedAt'] as String? ?? ''),
     );
   }
+}
+
+/// One season of a series, with its episodes in the order they air.
+class SeriesSeason {
+  const SeriesSeason({
+    required this.number,
+    required this.name,
+    required this.episodes,
+  });
+
+  final int number;
+  final String name;
+
+  /// [MediaKind.episode] items, each playable on its own.
+  final List<MediaItem> episodes;
+}
+
+/// What a series expands into when it is opened.
+///
+/// Fetched on demand rather than stored with the catalog: a panel with a few
+/// thousand series holds more episodes than its channels and films together,
+/// and nobody browses more than a handful.
+class SeriesDetail {
+  const SeriesDetail({
+    required this.seriesId,
+    required this.seasons,
+    this.plot,
+    this.cover,
+  });
+
+  final String seriesId;
+  final List<SeriesSeason> seasons;
+  final String? plot;
+  final String? cover;
+
+  bool get isEmpty => seasons.every((s) => s.episodes.isEmpty);
+  int get episodeCount =>
+      seasons.fold(0, (count, season) => count + season.episodes.length);
+
+  /// Every episode in order, which is what "play next" walks.
+  List<MediaItem> get allEpisodes => [
+    for (final season in seasons) ...season.episodes,
+  ];
 }
 
 /// App-wide preferences.

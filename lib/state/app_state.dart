@@ -617,7 +617,7 @@ class AppState extends ChangeNotifier {
     String search = '',
   }) {
     final needle = search.trim().toLowerCase();
-    final source = kind == MediaKind.live ? _catalog.live : _catalog.movies;
+    final source = _catalog.of(kind);
     return [
       for (final item in source)
         if ((group == null || (item.group ?? '').trim() == group) &&
@@ -626,10 +626,45 @@ class AppState extends ChangeNotifier {
     ];
   }
 
+  // --- Series ---------------------------------------------------------------
+
+  /// Episode lists already fetched this session, keyed by series id.
+  final _seriesCache = <String, SeriesDetail>{};
+
+  /// Episodes of the series currently open, so the player can walk to the next
+  /// one the way it walks to the next channel.
+  List<MediaItem> _openEpisodes = const [];
+
+  SeriesDetail? cachedSeries(String seriesId) => _seriesCache[seriesId];
+
+  /// Fetches a series' seasons, remembering the result for this session.
+  Future<SeriesDetail> loadSeries(String seriesId, {bool refresh = false}) async {
+    final cached = _seriesCache[seriesId];
+    if (cached != null && !refresh) {
+      _openEpisodes = cached.allEpisodes;
+      return cached;
+    }
+    final source = _current;
+    if (source == null) {
+      throw PlaylistException('No playlist is loaded.');
+    }
+    final detail = await _repository.seriesDetail(source, _settings, seriesId);
+    _seriesCache[seriesId] = detail;
+    _openEpisodes = detail.allEpisodes;
+    return detail;
+  }
+
   /// Channels adjacent to [item] within its own group, for next/previous
   /// zapping in the player.
   List<MediaItem> zapListFor(MediaItem item) {
-    final pool = item.kind == MediaKind.live ? _catalog.live : _catalog.movies;
+    // An episode's neighbours are the rest of its series, in order — which is
+    // what "next" should mean while watching one.
+    if (item.kind == MediaKind.episode) {
+      return _openEpisodes.any((e) => e.id == item.id)
+          ? _openEpisodes
+          : [item];
+    }
+    final pool = _catalog.of(item.kind);
     final group = (item.group ?? '').trim();
     if (group.isEmpty) return pool;
     final inGroup = pool.where((e) => (e.group ?? '').trim() == group).toList();

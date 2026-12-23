@@ -173,6 +173,130 @@ class XtreamClient {
     return out;
   }
 
+  /// Series, as folders. Each one is opened with [seriesDetail] to get its
+  /// episodes; the entry itself carries no URL and never plays.
+  Future<List<MediaItem>> seriesStreams() async {
+    final categories = await _categories('get_series_categories');
+    final rows = await _rows('get_series');
+    final out = <MediaItem>[];
+    for (final row in rows) {
+      final id = _toInt(row['series_id']);
+      final name = (row['name'] as String?)?.trim();
+      if (id == null || name == null || name.isEmpty) continue;
+      out.add(
+        MediaItem(
+          id: 'xt:series:$id',
+          name: name,
+          url: '',
+          kind: MediaKind.series,
+          logo:
+              _blankToNull(row['cover'] as String?) ??
+              _blankToNull(row['stream_icon'] as String?),
+          group: categories[_categoryKey(row)] ?? 'Uncategorised',
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// The seasons and episodes of one series.
+  ///
+  /// Panels disagree about the shape here more than anywhere else in the API:
+  /// `episodes` arrives as an object keyed by season number on most, as a
+  /// list on some, and season numbers appear as both strings and integers. The
+  /// parsing below accepts all of those rather than trusting one.
+  Future<SeriesDetail> seriesDetail(String seriesItemId) async {
+    final numericId = seriesItemId.split(':').last;
+    final data = await _call({
+      'action': 'get_series_info',
+      'series_id': numericId,
+    });
+    if (data is! Map) {
+      throw XtreamException('The panel returned no episodes for this series.');
+    }
+    final map = data.cast<String, dynamic>();
+    if (map['error'] != null) {
+      throw XtreamException('The panel reported: ${map['error']}');
+    }
+
+    final info = (map['info'] as Map?)?.cast<String, dynamic>();
+    final seasonNames = <int, String>{
+      for (final row in (map['seasons'] as List?) ?? const [])
+        if (row is Map)
+          ?_toInt(row['season_number']): _blankToNull(row['name'] as String?) ??
+              'Season ${_toInt(row['season_number']) ?? 1}',
+    };
+
+    final grouped = <int, List<MediaItem>>{};
+    void take(Object? season, Object? rows) {
+      if (rows is! List) return;
+      final number = _toInt(season) ?? 1;
+      for (final row in rows) {
+        if (row is! Map) continue;
+        final episode = _episode(row.cast<String, dynamic>(), number);
+        if (episode != null) {
+          (grouped[number] ??= <MediaItem>[]).add(episode);
+        }
+      }
+    }
+
+    final episodes = map['episodes'];
+    if (episodes is Map) {
+      episodes.forEach(take);
+    } else if (episodes is List) {
+      // A flat list: the season comes from each row instead.
+      for (final row in episodes) {
+        if (row is! Map) continue;
+        final cast = row.cast<String, dynamic>();
+        take(cast['season'], [cast]);
+      }
+    }
+
+    final numbers = grouped.keys.toList()..sort();
+    return SeriesDetail(
+      seriesId: seriesItemId,
+      plot: _blankToNull(info?['plot'] as String?),
+      cover: _blankToNull(info?['cover'] as String?),
+      seasons: [
+        for (final number in numbers)
+          SeriesSeason(
+            number: number,
+            name: seasonNames[number] ?? 'Season $number',
+            episodes: grouped[number]!
+              ..sort((a, b) => a.name.compareTo(b.name)),
+          ),
+      ],
+    );
+  }
+
+  MediaItem? _episode(Map<String, dynamic> row, int season) {
+    final id = _blankToNull(row['id']?.toString());
+    if (id == null) return null;
+    final number = _toInt(row['episode_num']);
+    final title = _blankToNull(row['title'] as String?);
+    final ext = _blankToNull(row['container_extension'] as String?) ?? 'mp4';
+    final label = switch ((number, title)) {
+      (final n?, final t?) => '${_two(n)}. $t',
+      (final n?, null) => 'Episode ${_two(n)}',
+      (null, final t?) => t,
+      _ => 'Episode $id',
+    };
+    final info = (row['info'] as Map?)?.cast<String, dynamic>();
+    return MediaItem(
+      id: 'xt:episode:$id',
+      name: label,
+      url: '$origin/series/${_seg(username)}/${_seg(password)}/$id.$ext',
+      kind: MediaKind.episode,
+      logo:
+          _blankToNull(info?['movie_image'] as String?) ??
+          _blankToNull(row['cover'] as String?),
+      group: 'Season $season',
+    );
+  }
+
+  /// Episode numbers sort as text in the season list, so they are padded.
+  static String _two(int value) => value.toString().padLeft(2, '0');
+
   Future<Map<String, String>> _categories(String action) async {
     try {
       final rows = await _rows(action);

@@ -196,14 +196,51 @@ class Repository {
       movies = const [];
     }
 
+    // Same for series: plenty of accounts carry none, and a panel that
+    // refuses the series actions still has working channels and films.
+    List<MediaItem> series;
+    try {
+      series = await client.seriesStreams();
+    } on XtreamException {
+      series = const [];
+    }
+
     return Catalog(
       live: live,
       movies: movies,
+      series: series,
       epgUrl: source.epgUrl ?? '${client.origin}/xmltv.php'
           '?username=${Uri.encodeQueryComponent(username)}'
           '&password=${Uri.encodeQueryComponent(password ?? '')}',
       fetchedAt: DateTime.now(),
     );
+  }
+
+  /// The seasons and episodes of one series, fetched when it is opened.
+  ///
+  /// Only Xtream panels have series: an M3U playlist is a flat list of URLs
+  /// with no notion of one, so there is nothing to ask.
+  Future<SeriesDetail> seriesDetail(
+    PlaylistSource source,
+    Settings settings,
+    String seriesItemId,
+  ) async {
+    final host = source.host?.trim();
+    final username = source.username?.trim();
+    if (source.kind != SourceKind.xtream ||
+        host == null ||
+        host.isEmpty ||
+        username == null) {
+      throw PlaylistException('Series need an Xtream account.');
+    }
+    final client = XtreamClient(
+      host: host,
+      username: username,
+      password: source.password ?? '',
+      userAgent: source.userAgent ?? settings.userAgent,
+      client: _client,
+    );
+    return client.seriesDetail(seriesItemId);
   }
 
   /// Checks credentials before a source is saved, so the user finds out in the

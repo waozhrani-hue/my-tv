@@ -6,6 +6,7 @@ import '../state/app_state.dart';
 import 'add_source_page.dart';
 import 'downloads_page.dart';
 import 'player_page.dart';
+import 'series_page.dart';
 import 'settings_page.dart';
 import 'theme.dart';
 import 'widgets/common.dart';
@@ -13,6 +14,7 @@ import 'widgets/common.dart';
 enum BrowseSection {
   live('Live TV', Icons.live_tv_rounded),
   movies('Movies', Icons.movie_outlined),
+  series('Series', Icons.video_library_outlined),
   favorites('Favourites', Icons.star_rounded),
   downloads('Downloads', Icons.download_rounded),
   recent('Recent', Icons.history_rounded);
@@ -76,6 +78,7 @@ class _BrowsePageState extends State<BrowsePage> {
   List<BrowseSection> _visibleSections(AppState state) => [
     BrowseSection.live,
     if (state.catalog.movies.isNotEmpty) BrowseSection.movies,
+    if (state.catalog.series.isNotEmpty) BrowseSection.series,
     BrowseSection.favorites,
     // Always offered once something is saved, so it can be reached with no
     // network at all - which is the whole point of it.
@@ -355,6 +358,7 @@ class _BrowsePageState extends State<BrowsePage> {
     return switch (_section) {
       BrowseSection.live => state.catalog.groupsOf(MediaKind.live),
       BrowseSection.movies => state.catalog.groupsOf(MediaKind.movie),
+      BrowseSection.series => state.catalog.groupsOf(MediaKind.series),
       BrowseSection.favorites ||
       BrowseSection.recent ||
       BrowseSection.downloads => const [],
@@ -374,6 +378,11 @@ class _BrowsePageState extends State<BrowsePage> {
       ),
       BrowseSection.movies => state.query(
         kind: MediaKind.movie,
+        group: _group,
+        search: _search.text,
+      ),
+      BrowseSection.series => state.query(
+        kind: MediaKind.series,
         group: _group,
         search: _search.text,
       ),
@@ -433,7 +442,8 @@ class _BrowsePageState extends State<BrowsePage> {
         items: items,
         onPlay: _play,
         // Films have poster art worth showing tall; channel logos do not.
-        poster: _section == BrowseSection.movies,
+        poster: _section == BrowseSection.movies ||
+            _section == BrowseSection.series,
       );
     }
     return _ItemList(
@@ -446,15 +456,20 @@ class _BrowsePageState extends State<BrowsePage> {
 
   /// Films and channels keep separate layout preferences. Favourites and
   /// history are mixed, so they follow the channel setting.
-  ViewMode _viewMode(AppState state) => _section == BrowseSection.movies
+  ViewMode _viewMode(AppState state) => _isPoster
       ? state.settings.movieView
       : state.settings.liveView;
+
+  /// Series sit with films: both have poster art and both are browsed the
+  /// same way, so they share the one layout preference.
+  bool get _isPoster =>
+      _section == BrowseSection.movies || _section == BrowseSection.series;
 
   void _toggleViewMode(AppState state) {
     final settings = state.settings;
     final next = _viewMode(state).other;
     state.updateSettings(
-      _section == BrowseSection.movies
+      _isPoster
           ? settings.copyWith(movieView: next)
           : settings.copyWith(liveView: next),
     );
@@ -487,6 +502,13 @@ class _BrowsePageState extends State<BrowsePage> {
   }
 
   void _play(MediaItem item) {
+    // A series is a folder, not a stream: opening one lists its episodes.
+    if (item.kind == MediaKind.series) {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => SeriesPage(series: item)),
+      );
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => PlayerPage(item: item),
@@ -819,7 +841,7 @@ class _ItemList extends StatelessWidget {
                       ),
                     ),
                     if (item.kind == MediaKind.movie)
-                      _SaveOfflineButton(item: item),
+                      SaveOfflineButton(item: item),
                     if (onRemove case final remove?)
                       IconButton(
                         onPressed: () => remove(item.id),
@@ -835,7 +857,7 @@ class _ItemList extends StatelessWidget {
                     if (state.progressFor(item.id) case final watched?)
                       Padding(
                         padding: const EdgeInsets.only(top: 7, left: 57, right: 8),
-                        child: _ProgressStripe(fraction: watched.fraction),
+                        child: ProgressStripe(fraction: watched.fraction),
                       ),
                   ],
                 ),
@@ -946,7 +968,7 @@ class _ItemGrid extends StatelessWidget {
                           color: Colors.black.withValues(alpha: 0.45),
                           borderRadius: BorderRadius.circular(8),
                         ),
-                        child: _SaveOfflineButton(item: item, compact: true),
+                        child: SaveOfflineButton(item: item, compact: true),
                       ),
                     ),
                   if (watched != null)
@@ -954,7 +976,7 @@ class _ItemGrid extends StatelessWidget {
                       left: 8,
                       right: 8,
                       bottom: 8,
-                      child: _ProgressStripe(fraction: watched.fraction),
+                      child: ProgressStripe(fraction: watched.fraction),
                     ),
                 ],
               ),
@@ -974,8 +996,8 @@ class _ItemGrid extends StatelessWidget {
 }
 
 /// Saves a film to the device, and then shows that it is saved.
-class _SaveOfflineButton extends StatelessWidget {
-  const _SaveOfflineButton({required this.item, this.compact = false});
+class SaveOfflineButton extends StatelessWidget {
+  const SaveOfflineButton({super.key, required this.item, this.compact = false});
 
   final MediaItem item;
 
@@ -1026,8 +1048,8 @@ class _SaveOfflineButton extends StatelessWidget {
 }
 
 /// How far through a film the viewer got, drawn under its tile or row.
-class _ProgressStripe extends StatelessWidget {
-  const _ProgressStripe({required this.fraction});
+class ProgressStripe extends StatelessWidget {
+  const ProgressStripe({super.key, required this.fraction});
 
   final double fraction;
 
