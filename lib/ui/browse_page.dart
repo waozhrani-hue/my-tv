@@ -5,6 +5,7 @@ import '../data/models.dart';
 import '../state/app_state.dart';
 import 'add_source_page.dart';
 import 'downloads_page.dart';
+import 'movie_page.dart';
 import 'player_page.dart';
 import 'series_page.dart';
 import 'settings_page.dart';
@@ -88,11 +89,27 @@ class _BrowsePageState extends State<BrowsePage> {
   ];
 
   void _selectSection(BrowseSection section) {
+    if (section == _section) return;
     setState(() {
       _section = section;
       _group = null;
+      // Looking for one title across channels, films and series is one
+      // search. The personal lists are not part of it, and a leftover word
+      // there only makes them look empty.
+      if (!_isCatalog(section)) _search.clear();
     });
   }
+
+  static bool _isCatalog(BrowseSection section) => switch (section) {
+    BrowseSection.live || BrowseSection.movies || BrowseSection.series => true,
+    _ => false,
+  };
+
+  /// One scroll position per list. Without it every section and category
+  /// shared the same one, so choosing another opened it part-way down.
+  Key get _listKey => PageStorageKey<String>(
+    '${_section.name}|${_group ?? ''}|${_search.text.trim()}',
+  );
 
   // --- Layouts -------------------------------------------------------------
 
@@ -105,7 +122,9 @@ class _BrowsePageState extends State<BrowsePage> {
           onDestinationSelected: (i) => _selectSection(sections[i]),
           labelType: NavigationRailLabelType.all,
           leading: const Padding(
-            padding: EdgeInsets.symmetric(vertical: 18),
+            // The rail is only as wide as its widest child, and that is this
+            // one, so without a margin it touches both edges.
+            padding: EdgeInsets.symmetric(vertical: 18, horizontal: 10),
             child: AppLogo(size: 34),
           ),
           trailing: Expanded(
@@ -134,6 +153,7 @@ class _BrowsePageState extends State<BrowsePage> {
           SizedBox(
             width: 232,
             child: _GroupList(
+              key: PageStorageKey<String>('groups|${_section.name}'),
               groups: groups,
               selected: _group,
               onSelected: (g) => setState(() => _group = g),
@@ -167,6 +187,7 @@ class _BrowsePageState extends State<BrowsePage> {
         ),
         if (groups.isNotEmpty)
           _GroupChips(
+            key: PageStorageKey<String>('groups|${_section.name}'),
             groups: groups,
             selected: _group,
             onSelected: (g) => setState(() => _group = g),
@@ -355,14 +376,18 @@ class _BrowsePageState extends State<BrowsePage> {
 
   List<String> _groupsForSection(AppState state) {
     if (state.status != LoadStatus.ready) return const [];
-    return switch (_section) {
+    final groups = switch (_section) {
       BrowseSection.live => state.catalog.groupsOf(MediaKind.live),
       BrowseSection.movies => state.catalog.groupsOf(MediaKind.movie),
       BrowseSection.series => state.catalog.groupsOf(MediaKind.series),
       BrowseSection.favorites ||
       BrowseSection.recent ||
-      BrowseSection.downloads => const [],
+      BrowseSection.downloads => const <String>[],
     };
+    // Another playlist has other categories; filtering by one it does not
+    // have would leave an empty list with no reason given.
+    if (_group != null && !groups.contains(_group)) _group = null;
+    return groups;
   }
 
   List<MediaItem> _items(AppState state) {
@@ -397,7 +422,7 @@ class _BrowsePageState extends State<BrowsePage> {
     // Downloads are on the device, so they show whatever the playlist is
     // doing - including when it has failed to load for want of a network.
     if (_section == BrowseSection.downloads) {
-      return DownloadsView(onPlay: _play);
+      return DownloadsView(onPlay: _playNow);
     }
 
     switch (state.status) {
@@ -439,6 +464,7 @@ class _BrowsePageState extends State<BrowsePage> {
 
     if (_viewMode(state) == ViewMode.grid) {
       return _ItemGrid(
+        key: _listKey,
         items: items,
         onPlay: _play,
         // Films have poster art worth showing tall; channel logos do not.
@@ -447,6 +473,7 @@ class _BrowsePageState extends State<BrowsePage> {
       );
     }
     return _ItemList(
+      key: _listKey,
       items: items,
       onPlay: _play,
       // A single entry can be dropped from the history without clearing it.
@@ -501,14 +528,32 @@ class _BrowsePageState extends State<BrowsePage> {
     };
   }
 
+  /// Opens an item the way its kind deserves: a channel plays, and anything
+  /// with a story says what it is first.
   void _play(MediaItem item) {
-    // A series is a folder, not a stream: opening one lists its episodes.
-    if (item.kind == MediaKind.series) {
+    // An episode opens its series, at that episode, so the rest of the run
+    // is in reach. One whose series is not listed can still be played.
+    final series = item.kind == MediaKind.series
+        ? item
+        : context.read<AppState>().seriesFor(item);
+    if (series != null) {
       Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => SeriesPage(series: item)),
+        MaterialPageRoute<void>(builder: (_) => SeriesPage(series: series)),
       );
       return;
     }
+    if (item.kind == MediaKind.movie) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => MoviePage(movie: item)),
+      );
+      return;
+    }
+    _playNow(item);
+  }
+
+  /// Straight to the player: channels, and anything already on the device,
+  /// which has to work with no network to describe it.
+  void _playNow(MediaItem item) {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => PlayerPage(item: item),
@@ -659,6 +704,7 @@ class _SourceMenu extends StatelessWidget {
 
 class _GroupList extends StatelessWidget {
   const _GroupList({
+    super.key,
     required this.groups,
     required this.selected,
     required this.onSelected,
@@ -715,6 +761,7 @@ class _GroupList extends StatelessWidget {
 
 class _GroupChips extends StatelessWidget {
   const _GroupChips({
+    super.key,
     required this.groups,
     required this.selected,
     required this.onSelected,
@@ -752,6 +799,7 @@ class _GroupChips extends StatelessWidget {
 
 class _ItemList extends StatelessWidget {
   const _ItemList({
+    super.key,
     required this.items,
     required this.onPlay,
     this.onRemove,
@@ -772,7 +820,7 @@ class _ItemList extends StatelessWidget {
       separatorBuilder: (_, _) => const SizedBox(height: 2),
       itemBuilder: (context, index) {
         final item = items[index];
-        final isFavorite = state.isFavorite(item.id);
+        final isFavorite = state.isFavoriteItem(item);
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Material(
@@ -877,6 +925,7 @@ class _ItemList extends StatelessWidget {
 /// are wide and must not be cropped.
 class _ItemGrid extends StatelessWidget {
   const _ItemGrid({
+    super.key,
     required this.items,
     required this.onPlay,
     required this.poster,
@@ -900,7 +949,7 @@ class _ItemGrid extends StatelessWidget {
       itemCount: items.length,
       itemBuilder: (context, index) {
         final item = items[index];
-        final isFavorite = state.isFavorite(item.id);
+        final isFavorite = state.isFavoriteItem(item);
         final watched = state.progressFor(item.id);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,

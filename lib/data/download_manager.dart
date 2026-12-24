@@ -89,10 +89,10 @@ class DownloadManager extends ChangeNotifier {
 
   // --- Queue ---------------------------------------------------------------
 
-  /// Adds a film to the queue. Live channels are refused: there is no end to
-  /// download, and the file would grow until the disk filled.
+  /// Adds a film or an episode to the queue. Live channels are refused: there
+  /// is no end to download, and the file would grow until the disk filled.
   Future<void> enqueue(MediaItem item, {required String userAgent}) async {
-    if (item.kind != MediaKind.movie) return;
+    if (!item.hasPosition) return;
     final existing = _records[item.id];
     if (existing != null && (existing.isActive || existing.isComplete)) return;
 

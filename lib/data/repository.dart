@@ -225,22 +225,39 @@ class Repository {
     Settings settings,
     String seriesItemId,
   ) async {
+    final client = _panelFor(source, settings);
+    if (client == null) {
+      throw PlaylistException('Series need an Xtream account.');
+    }
+    return client.seriesDetail(seriesItemId);
+  }
+
+  /// Plot, cast, year and so on for one film. Empty for an M3U playlist,
+  /// which carries nothing beyond a name.
+  Future<MediaDetails> movieDetails(
+    PlaylistSource source,
+    Settings settings,
+    String movieItemId,
+  ) async =>
+      await _panelFor(source, settings)?.movieDetails(movieItemId) ??
+      const MediaDetails();
+
+  XtreamClient? _panelFor(PlaylistSource source, Settings settings) {
     final host = source.host?.trim();
     final username = source.username?.trim();
     if (source.kind != SourceKind.xtream ||
         host == null ||
         host.isEmpty ||
         username == null) {
-      throw PlaylistException('Series need an Xtream account.');
+      return null;
     }
-    final client = XtreamClient(
+    return XtreamClient(
       host: host,
       username: username,
       password: source.password ?? '',
       userAgent: source.userAgent ?? settings.userAgent,
       client: _client,
     );
-    return client.seriesDetail(seriesItemId);
   }
 
   /// Checks credentials before a source is saved, so the user finds out in the

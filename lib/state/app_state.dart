@@ -66,6 +66,15 @@ class AppState extends ChangeNotifier {
 
   bool isFavorite(String id) => _favorites.containsKey(id);
 
+  /// Whether the star on [item] should be lit. An episode answers for its
+  /// series, because that is what its star keeps.
+  bool isFavoriteItem(MediaItem item) =>
+      isFavorite(item.id) || isFavorite(_favoriteTarget(item).id);
+
+  /// What starring [item] should keep. One episode is a dead end - there is
+  /// no way on to the next one - so an episode keeps its whole series.
+  MediaItem _favoriteTarget(MediaItem item) => seriesFor(item) ?? item;
+
   MediaItem? itemById(String id) => _index[id];
 
   /// Reads everything off disk and loads the last used playlist.
@@ -123,6 +132,7 @@ class AppState extends ChangeNotifier {
       _current = _sources.isEmpty ? null : _sources.first;
       _catalog = const Catalog();
       _index = const {};
+      _seriesByName = const {};
       _status = LoadStatus.idle;
       _error = null;
       final next = _current;
@@ -152,6 +162,10 @@ class AppState extends ChangeNotifier {
   Future<void> _load(PlaylistSource source, {bool forceRefresh = false}) async {
     _status = LoadStatus.loading;
     _error = null;
+    // Ids are only unique within one provider, so what was fetched for the
+    // last playlist must not answer for this one.
+    _seriesCache.clear();
+    _movieCache.clear();
     notifyListeners();
 
     try {
@@ -165,8 +179,14 @@ class AppState extends ChangeNotifier {
       if (_current?.id != source.id) return;
       _catalog = catalog;
       _index = {
-        for (final item in [...catalog.live, ...catalog.movies]) item.id: item,
+        for (final item in [
+          ...catalog.live,
+          ...catalog.movies,
+          ...catalog.series,
+        ])
+          item.id: item,
       };
+      _seriesByName = _uniqueNames(catalog.series);
       _status = LoadStatus.ready;
       _error = null;
       unawaited(_refreshSavedItems());
@@ -174,6 +194,7 @@ class AppState extends ChangeNotifier {
       if (_current?.id != source.id) return;
       _catalog = const Catalog();
       _index = const {};
+      _seriesByName = const {};
       _status = LoadStatus.error;
       _error = e is PlaylistException ? e.message : e.toString();
     }
@@ -184,7 +205,14 @@ class AppState extends ChangeNotifier {
 
   Future<void> toggleFavorite(MediaItem item) async {
     final next = {..._favorites};
-    if (next.remove(item.id) == null) next[item.id] = item;
+    final target = _favoriteTarget(item);
+    if (isFavoriteItem(item)) {
+      next
+        ..remove(item.id)
+        ..remove(target.id);
+    } else {
+      next[target.id] = target;
+    }
     _favorites = next;
     notifyListeners();
     await _store.writeFavorites(next.values.toList());
@@ -247,9 +275,19 @@ class AppState extends ChangeNotifier {
   ];
 
   /// The catalog's copy when it is loaded, else the saved one — unless that
-  /// is a pre-1.4 placeholder, which carries no URL and cannot be played.
+  /// is a pre-1.4 placeholder, which carries no URL and cannot be played. A
+  /// series carries none either, but it is opened rather than played.
   MediaItem? _resolve(MediaItem saved) =>
-      _index[saved.id] ?? (saved.isPlayable ? saved : null);
+      _freshCopy(saved) ??
+      (saved.isPlayable || saved.kind == MediaKind.series ? saved : null);
+
+  /// The catalog's copy of something saved. A series has no URL to tell two
+  /// providers' number 42 apart, so for those the name has to agree as well.
+  MediaItem? _freshCopy(MediaItem saved) {
+    final fresh = _index[saved.id];
+    if (fresh == null || saved.kind != MediaKind.series) return fresh;
+    return _nameKey(fresh.name) == _nameKey(saved.name) ? fresh : null;
+  }
 
   /// Replaces saved favourites and history with the catalog's own copies, so
   /// a renamed channel or a changed stream URL is picked up, and entries saved
@@ -260,7 +298,15 @@ class AppState extends ChangeNotifier {
     var favoritesChanged = false;
     final favorites = <String, MediaItem>{};
     for (final entry in _favorites.entries) {
-      final fresh = _index[entry.key];
+      // Episodes used to be kept on their own; they become their series here,
+      // so an old favourite leads somewhere too.
+      final series = seriesFor(entry.value);
+      if (series != null) {
+        favorites[series.id] = series;
+        favoritesChanged = true;
+        continue;
+      }
+      final fresh = _freshCopy(entry.value);
       favorites[entry.key] = fresh ?? entry.value;
       if (fresh != null && fresh.url != entry.value.url) favoritesChanged = true;
     }
@@ -304,7 +350,7 @@ class AppState extends ChangeNotifier {
     Duration position,
     Duration duration,
   ) async {
-    if (item.kind != MediaKind.movie) return;
+    if (!item.hasPosition) return;
 
     final entry = WatchProgress(position: position, duration: duration);
     final next = {..._progress};
@@ -492,6 +538,7 @@ class AppState extends ChangeNotifier {
       logo: item.logo,
       group: item.group,
       tvgId: item.tvgId,
+      seriesId: item.seriesId,
     );
   }
 
@@ -631,38 +678,107 @@ class AppState extends ChangeNotifier {
   /// Episode lists already fetched this session, keyed by series id.
   final _seriesCache = <String, SeriesDetail>{};
 
-  /// Episodes of the series currently open, so the player can walk to the next
-  /// one the way it walks to the next channel.
-  List<MediaItem> _openEpisodes = const [];
+  /// Film details already fetched this session, keyed by film id.
+  final _movieCache = <String, MediaDetails>{};
+
+  /// Name -> series, for episodes saved before they recorded which series
+  /// they came from.
+  Map<String, MediaItem> _seriesByName = const {};
+
+  static String _nameKey(String name) => name.trim().toLowerCase();
+
+  /// A name listed twice - in two qualities, say - identifies neither.
+  static Map<String, MediaItem> _uniqueNames(List<MediaItem> series) {
+    final byName = <String, MediaItem>{};
+    final repeated = <String>{};
+    for (final item in series) {
+      final key = _nameKey(item.name);
+      if (byName.containsKey(key)) repeated.add(key);
+      byName[key] = item;
+    }
+    return byName..removeWhere((name, _) => repeated.contains(name));
+  }
+
+  /// Whether an episode came from the account that is loaded now. Ids are
+  /// only unique within one provider. Goes by the account rather than the
+  /// host, which providers move without anything else changing.
+  bool _isFromCurrentAccount(MediaItem episode) {
+    final username = _current?.username?.trim();
+    if (username == null || username.isEmpty) return false;
+    return episode.url.contains('/series/${Uri.encodeComponent(username)}/');
+  }
+
+  static final _episodeNumber = RegExp(r'^\d+\.\s+');
+  static final _episodeMarker = RegExp(
+    r'[\s\-–|:]+S\d{1,3}\s*E\d{1,4}\b.*$',
+    caseSensitive: false,
+  );
 
   SeriesDetail? cachedSeries(String seriesId) => _seriesCache[seriesId];
+
+  /// The series an episode belongs to, or null for anything else, and for an
+  /// episode whose series this playlist does not list.
+  MediaItem? seriesFor(MediaItem item) {
+    if (item.kind != MediaKind.episode || !_isFromCurrentAccount(item)) {
+      return null;
+    }
+    final id = item.seriesId;
+    if (id != null) return _index[id];
+    // Panels title episodes "Series name - S01E02 - Episode name", so an
+    // older entry can still be traced. Only an exact name counts.
+    final name = item.name.replaceFirst(_episodeNumber, '');
+    final marker = _episodeMarker.firstMatch(name);
+    if (marker == null) return null;
+    return _seriesByName[_nameKey(name.substring(0, marker.start))];
+  }
+
+  /// The episode of [seriesId] watched most recently, if any is remembered.
+  MediaItem? lastWatchedOf(String seriesId) => _recents.firstWhereOrNull(
+    (e) =>
+        seriesFor(e)?.id == seriesId,
+  );
 
   /// Fetches a series' seasons, remembering the result for this session.
   Future<SeriesDetail> loadSeries(String seriesId, {bool refresh = false}) async {
     final cached = _seriesCache[seriesId];
-    if (cached != null && !refresh) {
-      _openEpisodes = cached.allEpisodes;
-      return cached;
-    }
+    if (cached != null && !refresh) return cached;
     final source = _current;
     if (source == null) {
       throw PlaylistException('No playlist is loaded.');
     }
     final detail = await _repository.seriesDetail(source, _settings, seriesId);
-    _seriesCache[seriesId] = detail;
-    _openEpisodes = detail.allEpisodes;
+    // The very same source, not just the same id: an edited playlist keeps
+    // its id while pointing somewhere else.
+    if (identical(_current, source)) _seriesCache[seriesId] = detail;
     return detail;
   }
 
+  /// Makes sure [zapListFor] can answer for an episode that was opened on its
+  /// own, from the history or a download, rather than from its series.
+  Future<void> loadEpisodesAround(MediaItem episode) async {
+    final id = seriesFor(episode)?.id;
+    if (id != null) await loadSeries(id);
+  }
+
+  /// Plot, cast, year and so on for a film, remembered for this session.
+  Future<MediaDetails> loadMovieDetails(MediaItem movie) async {
+    final cached = _movieCache[movie.id];
+    if (cached != null) return cached;
+    final source = _current;
+    if (source == null) return const MediaDetails();
+    final details = await _repository.movieDetails(source, _settings, movie.id);
+    if (identical(_current, source)) _movieCache[movie.id] = details;
+    return details;
+  }
   /// Channels adjacent to [item] within its own group, for next/previous
   /// zapping in the player.
   List<MediaItem> zapListFor(MediaItem item) {
     // An episode's neighbours are the rest of its series, in order — which is
     // what "next" should mean while watching one.
     if (item.kind == MediaKind.episode) {
-      return _openEpisodes.any((e) => e.id == item.id)
-          ? _openEpisodes
-          : [item];
+      final detail = _seriesCache[seriesFor(item)?.id];
+      final episodes = detail?.allEpisodes ?? const <MediaItem>[];
+      return episodes.any((e) => e.id == item.id) ? episodes : [item];
     }
     final pool = _catalog.of(item.kind);
     final group = (item.group ?? '').trim();

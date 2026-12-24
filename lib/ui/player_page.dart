@@ -2,19 +2,20 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:provider/provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
-import 'package:window_manager/window_manager.dart';
 
 import '../data/exo_engine.dart';
 import '../data/models.dart';
 import '../state/app_state.dart';
 import 'theme.dart';
 import 'widgets/common.dart';
+import 'widgets/window_chrome.dart';
 
 /// Full-screen playback with its own controls. One [Player] is kept alive for
 /// the whole visit, so zapping between channels reuses the decoder.
@@ -28,6 +29,10 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
+  /// Players on screen, so one that is closing does not hand the connection
+  /// to the downloads after another has already opened.
+  static var _openPlayers = 0;
+
   static const _hideDelay = Duration(milliseconds: 3500);
 
   /// How long the skip indicator stays up. Another double-tap inside this
@@ -61,6 +66,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   var _burstForward = true;
   var _burstVisible = false;
   Offset? _lastTapPosition;
+  PointerDeviceKind? _lastTapKind;
 
   // The channel list that slides over the video. It keeps its own hide timer:
   // a longer one than the controls, because reading a list takes longer than
@@ -144,6 +150,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
     // A provider that allows one connection at a time gives it to whichever
     // asks first, so a running download would leave nothing to play with.
+    _openPlayers++;
     _app.downloads.suspendForPlayback();
     WidgetsBinding.instance.addObserver(this);
 
@@ -157,15 +164,28 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // so a crash or a force-quit still leaves a usable position.
     _progressTimer = Timer.periodic(
       const Duration(seconds: 5),
-      (_) => _recordProgress(),
+      // Only while it moves: a stream that has been let go reports position
+      // zero, which would erase the real one.
+      (_) {
+        if (_playing) _recordProgress();
+      },
     );
   }
 
   void _recordProgress() {
-    if (_item.kind != MediaKind.movie) return;
-    if (!_playing || _duration <= Duration.zero) return;
+    if (!_positionIsReal) return;
     _app.saveProgress(_item, _position, _duration);
   }
+
+  /// Whether the position is worth keeping. In the first moments it is not:
+  /// the seek to the saved place has yet to land, and storing the zero that
+  /// stands in for it would erase that place. A dropped stream looks the same.
+  bool get _positionIsReal =>
+      _item.hasPosition &&
+      !_released &&
+      _pendingResume == null &&
+      _duration > Duration.zero &&
+      _position >= WatchProgress.minimum;
 
   /// Decides how decoded frames reach the screen.
   ///
@@ -234,8 +254,24 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       _pendingResume = null;
       return;
     }
-    await _mpv?.open(Media(url, httpHeaders: headers));
+    final player = _mpv;
+    if (player == null) return;
+    final id = _openId;
+    _opening = true;
+    await player.open(Media(url, httpHeaders: headers));
+    if (!mounted || id != _openId) return;
+    _opening = false;
+    // A file on the device can report its length before this line.
+    _applyPendingResume(player.state.duration);
   }
+
+  /// Counts deliberate opens, so an answer about one item is not applied to
+  /// the next.
+  var _openId = 0;
+
+  /// While true, a length that arrives may still be the previous item's, and
+  /// must not use up this one's saved place.
+  var _opening = false;
 
   void _listen() {
     final exo = _exo;
@@ -290,29 +326,35 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     final player = _mpv!;
     _subscriptions.addAll([
       player.stream.playing.listen((v) {
-        if (!mounted) return;
-        setState(() {
-          _playing = v;
-          // Pictures are back, so the retry budget is spent no longer.
-          if (v && _reconnecting) {
-            _reconnecting = false;
-            _retries = 0;
-          }
-        });
+        if (mounted) setState(() => _playing = v);
+      }),
+      player.stream.completed.listen((v) {
+        if (v) _onEnded();
       }),
       player.stream.buffering.listen((v) {
         if (mounted) setState(() => _buffering = v);
       }),
       player.stream.position.listen((v) {
-        if (mounted) setState(() => _position = v);
+        if (!mounted) return;
+        setState(() {
+          _position = v;
+          // Pictures are back, so the retry budget is spent no longer. mpv
+          // says "playing" as soon as it is asked to, connected or not; only
+          // a moving position means it worked.
+          if (_reconnecting && _reopened && v > Duration.zero) {
+            _reconnecting = false;
+            _retries = 0;
+          }
+        });
       }),
       player.stream.duration.listen((v) {
         if (!mounted) return;
         setState(() => _duration = v);
-        _applyPendingResume(v);
+        if (!_opening) _applyPendingResume(v);
       }),
       player.stream.volume.listen((v) {
-        if (mounted) setState(() => _volume = v);
+        // Muting is volume zero; keeping that would forget where to return.
+        if (mounted && !_muted) setState(() => _volume = v);
       }),
       player.stream.tracks.listen((v) {
         if (mounted) setState(() => _tracks = v);
@@ -342,7 +384,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         'demuxer-readahead-secs',
         '${settings.bufferAheadSeconds}',
       );
-      await platform.setProperty('cache-secs', '${settings.bufferAheadSeconds}');
+      await platform.setProperty(
+        'cache-secs',
+        '${settings.bufferAheadSeconds}',
+      );
       await platform.setProperty(
         'demuxer-max-bytes',
         '${settings.bufferAheadBytes}',
@@ -431,6 +476,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _open(MediaItem item) async {
+    _openId++;
+    _lastCut = null;
+    _seekTarget = null;
+    _resumeNotice?.close();
     setState(() {
       _error = null;
       _buffering = true;
@@ -442,7 +491,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     });
     _retryTimer?.cancel();
 
-    _pendingResume = item.kind == MediaKind.movie && _app.settings.resumePlayback
+    _refreshList();
+    _pendingResume = item.hasPosition && _app.settings.resumePlayback
         ? _app.progressFor(item.id)?.position
         : null;
 
@@ -489,9 +539,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// screen and the TV both.
   Future<void> _releaseConnection() async {
     if (_released || !_app.settings.releaseOnBackground) return;
+    _recordProgress();
     _released = true;
     _releasedAt = _isLive ? null : _position;
-    _recordProgress();
     _retryTimer?.cancel();
     await _exo?.stop();
     await _mpv?.stop();
@@ -521,16 +571,26 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   var _retries = 0;
   var _reconnecting = false;
 
+  /// Set once a retry has actually been sent, so that a position left over
+  /// from before the drop is not mistaken for recovery.
+  var _reopened = false;
+
   void _onStreamError(String message) {
     if (!mounted) return;
     // Nothing is wrong while the app is in the background with the stream
     // deliberately let go.
     if (_released) return;
+    // One failure is often several messages. The first is being dealt with.
+    if (_retryTimer?.isActive ?? false) return;
+
+    final id = _openId;
+    final at = _position;
+    final started = at > Duration.zero;
 
     // Ask the provider in parallel. If the answer is that the account is at
     // its connection limit or out of date, retrying is pointless and the
     // message below would hide the only thing worth knowing.
-    _diagnose();
+    if (!started) _diagnose();
 
     if (_retries >= _maxRetries) {
       setState(() {
@@ -541,34 +601,77 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
 
     _retries++;
+    _reopened = false;
     // 2s, 4s, 6s, 8s: long enough for a passing dip, short enough to feel
     // like the app is trying.
     final wait = Duration(seconds: 2 * _retries);
-    setState(() {
-      _error = null;
-      _reconnecting = true;
-    });
+    if (!started) {
+      setState(() {
+        _error = null;
+        _reconnecting = true;
+      });
+    }
 
-    _retryTimer?.cancel();
     _retryTimer = Timer(wait, () {
-      if (!mounted || !_reconnecting) return;
+      if (!mounted || _released || id != _openId) return;
+      // A damaged packet is reported the same way as a lost connection. If
+      // the picture has kept moving there is nothing to mend.
+      if (started && _playing && _position > at) {
+        _retries = 0;
+        return;
+      }
+      if (started) _diagnose();
+      setState(() {
+        _error = null;
+        _reconnecting = true;
+      });
       // Resume where it dropped rather than from the start of a film.
       _reopen(resumeAt: _isLive ? null : _position);
     });
   }
 
+  /// Where a film was last cut short, to tell that apart from a file whose
+  /// stated length is simply wrong.
+  Duration? _lastCut;
+
+  /// The stream ran out, which mpv does not report as an error.
+  void _onEnded() {
+    if (!mounted || _released) return;
+    if (_isLive) {
+      _onStreamError('The channel stopped sending.');
+      return;
+    }
+    final at = _position;
+    final cut = _lastCut;
+    final short =
+        _duration > Duration.zero && at < _duration - WatchProgress.tailMargin;
+    if (short &&
+        at > Duration.zero &&
+        (cut == null || (at - cut).abs() > const Duration(seconds: 30))) {
+      _lastCut = at;
+      _onStreamError('The stream stopped before the end.');
+      return;
+    }
+    // Finished: bring the controls up, since the next thing to do is there.
+    _hideTimer?.cancel();
+    setState(() => _controlsVisible = true);
+  }
+
   /// Replaces the player's own message when the provider gives a better one.
   ///
-  /// Only one question is in flight at a time: the retries would otherwise ask
-  /// the panel four times over for the same answer.
-  var _diagnosing = false;
+  /// Only one question per item is in flight at a time: the retries would
+  /// otherwise ask the panel four times over for the same answer.
+  int? _diagnosing;
 
   Future<void> _diagnose() async {
-    if (_diagnosing) return;
-    _diagnosing = true;
+    final id = _openId;
+    if (_diagnosing == id) return;
+    _diagnosing = id;
     try {
       final reason = await _app.explainPlaybackFailure();
       if (!mounted || reason == null || _released) return;
+      // Too late to matter: something else is playing, or this is again.
+      if (id != _openId || (!_reconnecting && _error == null)) return;
       _retryTimer?.cancel();
       setState(() {
         _error = reason;
@@ -576,7 +679,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         _retries = _maxRetries;
       });
     } finally {
-      _diagnosing = false;
+      if (_diagnosing == id) _diagnosing = null;
     }
   }
 
@@ -592,6 +695,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     };
     try {
       await _cmdOpen(_app.playableFor(_item).url, headers);
+      _reopened = true;
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -613,21 +717,31 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _showResumeNotice(target);
   }
 
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _resumeNotice;
+
   void _showResumeNotice(Duration at) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
+    final itemId = _item.id;
+    final notice = ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text('Resumed from ${formatClock(at)}'),
         duration: const Duration(seconds: 5),
+        // One with a button stays up for good unless told otherwise.
+        persist: false,
         action: SnackBarAction(
           label: 'Start over',
           onPressed: () {
+            if (!mounted || _item.id != itemId) return;
             _cmdSeek(Duration.zero);
-            _app.clearProgress(_item.id);
+            _app.clearProgress(itemId);
           },
         ),
       ),
     );
+    _resumeNotice = notice;
+    notice.closed.whenComplete(() {
+      if (identical(_resumeNotice, notice)) _resumeNotice = null;
+    });
   }
 
   @override
@@ -639,20 +753,38 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _retryTimer?.cancel();
     _listScroll.dispose();
     // Capture the final position before the player is torn down.
-    if (_item.kind == MediaKind.movie && _duration > Duration.zero) {
-      _app.saveProgress(_item, _position, _duration);
-    }
+    final app = _app;
+    final item = _item;
+    final position = _position;
+    final duration = _duration;
+    final wasFullscreen = _fullscreen;
+    final keep = _positionIsReal;
+    final notice = _resumeNotice;
+    _openPlayers--;
+    // These tell the rest of the app to rebuild, which it cannot do while
+    // this page is still being taken down.
+    final closed = _mpv?.dispose();
+    scheduleMicrotask(() async {
+      if (keep) app.saveProgress(item, position, duration);
+      notice?.close();
+      // Leaving the player must not leave the shell in fullscreen.
+      if (wasFullscreen) _exitFullscreenChrome();
+      // The account may allow one connection, so a download has to wait for
+      // the stream to let go of it.
+      try {
+        await closed;
+      } catch (_) {
+        // Gone either way.
+      }
+      if (_openPlayers == 0) app.downloads.resumeAfterPlayback();
+    });
     for (final sub in _subscriptions) {
       sub.cancel();
     }
     _focus.dispose();
     WidgetsBinding.instance.removeObserver(this);
-    _mpv?.dispose();
     _exo?.dispose();
-    _app.downloads.resumeAfterPlayback();
     WakelockPlus.disable();
-    // Leaving the player must not leave the shell in fullscreen.
-    if (_fullscreen) _exitFullscreenChrome();
     super.dispose();
   }
 
@@ -661,9 +793,23 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void _restartHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(_hideDelay, () {
-      if (mounted && _playing) setState(() => _controlsVisible = false);
+      if (!mounted || !_playing) return;
+      // Under a resting pointer they are about to be clicked.
+      if (_overControls) {
+        _restartHideTimer();
+        return;
+      }
+      setState(() => _controlsVisible = false);
     });
   }
+
+  var _overControls = false;
+
+  Widget _hoverable(Widget bar) => MouseRegion(
+    onEnter: (_) => _overControls = true,
+    onExit: (_) => _overControls = false,
+    child: bar,
+  );
 
   void _poke() {
     if (!_controlsVisible) setState(() => _controlsVisible = true);
@@ -685,7 +831,41 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   /// Everything that can be switched to from here: the current category, or
   /// the whole section when the category holds only this one item.
-  List<MediaItem> get _listItems => _app.zapListFor(_item);
+  ///
+  /// Worked out once per item. Every position tick rebuilds this page, and
+  /// filtering sixteen thousand channels each time is work the picture needs.
+  List<MediaItem> _listItems = const [];
+  String? _listedFor;
+
+  void _refreshList() {
+    final item = _item;
+    if (_listedFor == item.id) return;
+    _listedFor = item.id;
+    _listItems = _app.zapListFor(item);
+    if (item.kind != MediaKind.episode || _listItems.length > 1) return;
+
+    // Opened from the history rather than from its series, so the rest of
+    // the run is not known yet. Playback does not wait for it, and if it
+    // cannot be fetched the episode simply has no neighbours.
+    _app
+        .loadEpisodesAround(item)
+        .then((_) {
+          if (!mounted || _item.id != item.id) return;
+          setState(() => _listItems = _app.zapListFor(item));
+        })
+        .catchError((Object _) {});
+  }
+
+  int get _listIndex => _listItems.indexWhere((e) => e.id == _item.id);
+
+  /// Channels go round in a circle, the way a remote does. Episodes have a
+  /// first and a last.
+  bool _canZap(int offset) {
+    if (_listItems.length < 2) return false;
+    if (_item.kind != MediaKind.episode) return true;
+    final target = _listIndex + offset;
+    return target >= 0 && target < _listItems.length;
+  }
 
   void _showList() {
     // Nothing to switch between, so the panel would be an empty overlay.
@@ -718,14 +898,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   void _scrollToCurrent() {
     if (!_listScroll.hasClients) return;
-    final index = _listItems.indexWhere((e) => e.id == _item.id);
+    final index = _listIndex;
     if (index < 0) return;
     const rowHeight = _ChannelList.rowHeight;
     final viewport = _listScroll.position.viewportDimension;
     final target = (index * rowHeight) - (viewport / 2) + (rowHeight / 2);
-    _listScroll.jumpTo(
-      target.clamp(0.0, _listScroll.position.maxScrollExtent),
-    );
+    _listScroll.jumpTo(target.clamp(0.0, _listScroll.position.maxScrollExtent));
   }
 
   /// Switches without leaving playback, which is the point of the list.
@@ -751,21 +929,31 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _poke();
   }
 
+  Duration? _seekTarget;
+
   void _seekBy(Duration delta) {
     // Works wherever mpv reports a duration, which covers films and any live
     // stream with a DVR window. A plain live feed reports none, so this is a
     // no-op there without a separate check.
     if (_duration <= Duration.zero) return;
-    var target = _position + delta;
+    // Quick presses add up from where the last one was heading: the player
+    // reports the new position only once it gets there.
+    var target = (_seekTarget ?? _position) + delta;
     if (target < Duration.zero) target = Duration.zero;
     if (target > _duration) target = _duration;
+    _seekTarget = target;
     _cmdSeek(target);
     _poke();
   }
 
-  /// Decides what a double-tap means from where it landed: the outer thirds
-  /// skip, the middle third plays or pauses.
+  /// With a mouse, a double-click means full screen, as it does in every
+  /// desktop player. With a finger it depends on where it landed: the outer
+  /// thirds skip, the middle third plays or pauses.
   void _handleDoubleTap(double width) {
+    if (_lastTapKind == PointerDeviceKind.mouse) {
+      _toggleFullscreen();
+      return;
+    }
     final x = _lastTapPosition?.dx;
     final zone = width / 3;
     if (x == null || (x >= zone && x <= width - zone)) {
@@ -793,6 +981,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
     _burstTimer?.cancel();
     _burstTimer = Timer(_burstWindow, () {
+      _seekTarget = null;
       if (mounted) setState(() => _burstVisible = false);
     });
   }
@@ -823,7 +1012,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     setState(() => _fullscreen = next);
     if (next) {
       if (Platform.isWindows) {
-        await windowManager.setFullScreen(true);
+        await WindowChrome.setFullScreen(true);
       } else {
         await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
         await SystemChrome.setPreferredOrientations([
@@ -839,7 +1028,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   Future<void> _exitFullscreenChrome() async {
     if (Platform.isWindows) {
-      await windowManager.setFullScreen(false);
+      await WindowChrome.setFullScreen(false);
     } else {
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
@@ -848,13 +1037,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   /// Moves [offset] places through the current channel's own category.
   void _zap(int offset) {
+    if (!_canZap(offset)) return;
+    final index = _listIndex;
+    if (index < 0) return;
     // The outgoing item keeps its position before we move away from it.
     _recordProgress();
-    final list = _app.zapListFor(_item);
-    if (list.length < 2) return;
-    final index = list.indexWhere((e) => e.id == _item.id);
-    if (index < 0) return;
-    final next = list[(index + offset) % list.length];
+    final next = _listItems[(index + offset) % _listItems.length];
     setState(() => _item = next);
     _open(next);
     _poke();
@@ -875,6 +1063,17 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       return KeyEventResult.ignored;
     }
     _poke();
+    // Held down, only seeking and volume should carry on. Anything else
+    // would flip back and forth, or skip through the list a stream at a time.
+    if (event is KeyRepeatEvent &&
+        !{
+          LogicalKeyboardKey.arrowLeft,
+          LogicalKeyboardKey.arrowRight,
+          LogicalKeyboardKey.arrowUp,
+          LogicalKeyboardKey.arrowDown,
+        }.contains(event.logicalKey)) {
+      return KeyEventResult.handled;
+    }
     switch (event.logicalKey) {
       case LogicalKeyboardKey.space:
       case LogicalKeyboardKey.keyK:
@@ -965,7 +1164,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                 LayoutBuilder(
                   builder: (context, constraints) => GestureDetector(
                     onTap: _toggleControls,
-                    onDoubleTapDown: (d) => _lastTapPosition = d.localPosition,
+                    onDoubleTapDown: (d) {
+                      _lastTapPosition = d.localPosition;
+                      _lastTapKind = d.kind;
+                    },
                     onDoubleTap: () => _handleDoubleTap(constraints.maxWidth),
                     // A swipe in from the left edge opens the list; a swipe
                     // back out closes it.
@@ -1080,53 +1282,61 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Widget _controlsLayer() {
     return Column(
       children: [
-        _TopBar(
-          title: _item.name,
-          subtitle: _item.group,
-          isLive: _isLive,
-          onBack: _close,
-          onShowList: _listItems.length > 1 ? _toggleList : null,
-          listOpen: _listVisible,
-          onToggleStats: () {
-            setState(() => _statsVisible = !_statsVisible);
-            _poke();
-          },
-          statsOpen: _statsVisible,
-          trailing: _TrackMenus(
-            tracks: _tracks,
-            active: _activeTrack,
-            onAudio: (t) {
-              _exo?.setAudioTrack(t);
-              _mpv?.setAudioTrack(t);
+        _hoverable(
+          _TopBar(
+            title: _item.name,
+            subtitle: _item.group,
+            isLive: _isLive,
+            onBack: _close,
+            onShowList: _listItems.length > 1 ? _toggleList : null,
+            listOpen: _listVisible,
+            onToggleStats: () {
+              setState(() => _statsVisible = !_statsVisible);
               _poke();
             },
-            onSubtitle: (t) {
-              _exo?.setSubtitleTrack(t);
-              _mpv?.setSubtitleTrack(t);
-              _poke();
-            },
+            statsOpen: _statsVisible,
+            trailing: _TrackMenus(
+              tracks: _tracks,
+              active: _activeTrack,
+              onAudio: (t) {
+                _exo?.setAudioTrack(t);
+                _mpv?.setAudioTrack(t);
+                _poke();
+              },
+              onSubtitle: (t) {
+                _exo?.setSubtitleTrack(t);
+                _mpv?.setSubtitleTrack(t);
+                _poke();
+              },
+            ),
           ),
         ),
         const Spacer(),
-        _BottomBar(
-          isLive: _isLive,
-          playing: _playing,
-          position: _position,
-          duration: _duration,
-          volume: _volume,
-          muted: _muted || _volume == 0,
-          fullscreen: _fullscreen,
-          canZap: _app.zapListFor(_item).length > 1,
-          onTogglePlay: _togglePlay,
-          onSeek: (d) {
-            _cmdSeek(d);
-            _poke();
-          },
-          onVolume: _setVolume,
-          onToggleMute: _toggleMute,
-          onToggleFullscreen: _toggleFullscreen,
-          onPrevious: () => _zap(-1),
-          onNext: () => _zap(1),
+        _hoverable(
+          _BottomBar(
+            isLive: _isLive,
+            playing: _playing,
+            position: _position,
+            duration: _duration,
+            volume: _volume,
+            muted: _muted || _volume == 0,
+            fullscreen: _fullscreen,
+            canZap: _listItems.length > 1,
+            isEpisode: _item.kind == MediaKind.episode,
+            onTogglePlay: _togglePlay,
+            onSeek: (d) {
+              _cmdSeek(d);
+              // Stay where it was put rather than jump back until mpv arrives.
+              setState(() => _position = d);
+              _poke();
+            },
+            onScrub: _poke,
+            onVolume: _setVolume,
+            onToggleMute: _toggleMute,
+            onToggleFullscreen: _toggleFullscreen,
+            onPrevious: _canZap(-1) ? () => _zap(-1) : null,
+            onNext: _canZap(1) ? () => _zap(1) : null,
+          ),
         ),
       ],
     );
@@ -1453,7 +1663,10 @@ class _TopBar extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    if (isLive) ...[const LiveBadge(), const SizedBox(width: 8)],
+                    if (isLive) ...[
+                      const LiveBadge(),
+                      const SizedBox(width: 8),
+                    ],
                     Expanded(
                       child: Text(
                         title,
@@ -1617,10 +1830,7 @@ class _Panel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final group = items
-        .firstWhere(
-          (e) => e.id == currentId,
-          orElse: () => items.first,
-        )
+        .firstWhere((e) => e.id == currentId, orElse: () => items.first)
         .group;
 
     return DecoratedBox(
@@ -1773,7 +1983,10 @@ class _TrackMenus extends StatelessWidget {
         if (audio.length > 1)
           PopupMenuButton<AudioTrack>(
             tooltip: 'Audio track',
-            icon: const Icon(Icons.multitrack_audio_rounded, color: Colors.white),
+            icon: const Icon(
+              Icons.multitrack_audio_rounded,
+              color: Colors.white,
+            ),
             onSelected: onAudio,
             itemBuilder: (context) => [
               for (final track in audio)
@@ -1825,8 +2038,10 @@ class _BottomBar extends StatelessWidget {
     required this.muted,
     required this.fullscreen,
     required this.canZap,
+    required this.isEpisode,
     required this.onTogglePlay,
     required this.onSeek,
+    required this.onScrub,
     required this.onVolume,
     required this.onToggleMute,
     required this.onToggleFullscreen,
@@ -1842,13 +2057,17 @@ class _BottomBar extends StatelessWidget {
   final bool muted;
   final bool fullscreen;
   final bool canZap;
+  final bool isEpisode;
   final VoidCallback onTogglePlay;
   final ValueChanged<Duration> onSeek;
+  final VoidCallback onScrub;
   final ValueChanged<double> onVolume;
   final VoidCallback onToggleMute;
   final VoidCallback onToggleFullscreen;
-  final VoidCallback onPrevious;
-  final VoidCallback onNext;
+
+  /// Null at either end of a series: shown, but with nowhere to go.
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
 
   @override
   Widget build(BuildContext context) {
@@ -1873,36 +2092,22 @@ class _BottomBar extends StatelessWidget {
           // Shown whenever there is something to scrub through, which
           // includes a live stream with a DVR window.
           if (duration > Duration.zero)
-            Row(
-              children: [
-                const SizedBox(width: 8),
-                Text(formatClock(position), style: _timeStyle),
-                Expanded(
-                  child: Slider(
-                    value: position.inMilliseconds
-                        .clamp(0, duration.inMilliseconds)
-                        .toDouble(),
-                    max: duration.inMilliseconds.toDouble(),
-                    onChanged: (v) =>
-                        onSeek(Duration(milliseconds: v.round())),
-                  ),
-                ),
-                Text(formatClock(duration), style: _timeStyle),
-                const SizedBox(width: 8),
-              ],
+            _SeekRow(
+              position: position,
+              duration: duration,
+              onSeek: onSeek,
+              onScrub: onScrub,
             ),
           Row(
             children: [
               if (canZap)
                 _Btn(
                   icon: Icons.skip_previous_rounded,
-                  tooltip: 'Previous (P)',
+                  tooltip: isEpisode ? 'Previous episode (P)' : 'Previous (P)',
                   onPressed: onPrevious,
                 ),
               _Btn(
-                icon: playing
-                    ? Icons.pause_rounded
-                    : Icons.play_arrow_rounded,
+                icon: playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
                 tooltip: playing ? 'Pause (Space)' : 'Play (Space)',
                 onPressed: onTogglePlay,
                 size: 34,
@@ -1910,15 +2115,15 @@ class _BottomBar extends StatelessWidget {
               if (canZap)
                 _Btn(
                   icon: Icons.skip_next_rounded,
-                  tooltip: 'Next (N)',
+                  tooltip: isEpisode ? 'Next episode (N)' : 'Next (N)',
                   onPressed: onNext,
                 ),
               _Btn(
                 icon: muted
                     ? Icons.volume_off_rounded
                     : volume < 50
-                        ? Icons.volume_down_rounded
-                        : Icons.volume_up_rounded,
+                    ? Icons.volume_down_rounded
+                    : Icons.volume_up_rounded,
                 tooltip: 'Mute (M)',
                 onPressed: onToggleMute,
               ),
@@ -1950,12 +2155,68 @@ class _BottomBar extends StatelessWidget {
       ),
     );
   }
+}
 
-  static const _timeStyle = TextStyle(
-    fontSize: 12.5,
-    color: Colors.white,
-    fontFeatures: [FontFeature.tabularFigures()],
-  );
+const _timeStyle = TextStyle(
+  fontSize: 12.5,
+  color: Colors.white,
+  fontFeatures: [FontFeature.tabularFigures()],
+);
+
+/// The seek bar with its two times. While it is being dragged it follows the
+/// hand, and seeks once on release: a seek for every pixel would have the
+/// player chasing dozens of them over the network.
+class _SeekRow extends StatefulWidget {
+  const _SeekRow({
+    required this.position,
+    required this.duration,
+    required this.onSeek,
+    required this.onScrub,
+  });
+
+  final Duration position;
+  final Duration duration;
+  final ValueChanged<Duration> onSeek;
+  final VoidCallback onScrub;
+
+  @override
+  State<_SeekRow> createState() => _SeekRowState();
+}
+
+class _SeekRowState extends State<_SeekRow> {
+  double? _dragging;
+
+  @override
+  Widget build(BuildContext context) {
+    final max = widget.duration.inMilliseconds.toDouble();
+    final value = (_dragging ?? widget.position.inMilliseconds.toDouble())
+        .clamp(0.0, max);
+    return Row(
+      children: [
+        const SizedBox(width: 8),
+        Text(
+          formatClock(Duration(milliseconds: value.round())),
+          style: _timeStyle,
+        ),
+        Expanded(
+          child: Slider(
+            value: value,
+            max: max,
+            onChanged: (v) {
+              widget.onScrub();
+              setState(() => _dragging = v);
+            },
+            onChangeEnd: (v) {
+              setState(() => _dragging = null);
+              widget.onSeek(Duration(milliseconds: v.round()));
+            },
+          ),
+        ),
+        Text(formatClock(widget.duration), style: _timeStyle),
+        const SizedBox(width: 8),
+      ],
+    );
+  }
 }
 
 class _Btn extends StatelessWidget {
@@ -1968,7 +2229,7 @@ class _Btn extends StatelessWidget {
 
   final IconData icon;
   final String tooltip;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final double size;
 
   @override
@@ -1978,6 +2239,7 @@ class _Btn extends StatelessWidget {
       tooltip: tooltip,
       iconSize: size,
       color: Colors.white,
+      disabledColor: Colors.white.withValues(alpha: 0.3),
       icon: Icon(icon),
     );
   }

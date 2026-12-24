@@ -185,6 +185,60 @@ void main() {
       );
     });
 
+    test('episode 100 follows 99 rather than 10', () async {
+      final client = _client(
+        _panel(
+          info: {
+            'episodes': {
+              '1': [
+                for (final n in [100, 11, 99, 10])
+                  {'id': '$n', 'episode_num': n, 'title': 'E'},
+              ],
+            },
+          },
+        ),
+      );
+      final detail = await client.seriesDetail('xt:series:42');
+      expect(detail.allEpisodes.map((e) => e.id.split(':').last), [
+        '10',
+        '11',
+        '99',
+        '100',
+      ]);
+    });
+
+    test('empty lists where objects belong do not break the page', () async {
+      // What a PHP panel sends for a series it has no details on.
+      final client = _client(
+        _panel(
+          info: {
+            'info': const [],
+            'seasons': const {},
+            'episodes': {
+              '1': [
+                {'id': 7, 'episode_num': '1', 'title': 24, 'info': const []},
+              ],
+            },
+          },
+        ),
+      );
+      final detail = await client.seriesDetail('xt:series:42');
+      expect(detail.allEpisodes.single.name, '01. 24');
+      expect(detail.plot, isNull);
+    });
+
+    test('an unrated title has no rating rather than zero', () async {
+      final client = _client(
+        _panel(
+          info: {
+            'info': {'rating': '0', 'releaseDate': '2022-10-30'},
+          },
+        ),
+      );
+      final detail = await client.seriesDetail('xt:series:42');
+      expect(detail.about.rating, isNull);
+      expect(detail.about.year, '2022');
+    });
     test('an empty answer is empty, not an error', () async {
       final client = _client(_panel(info: const {}));
       final detail = await client.seriesDetail('xt:series:42');

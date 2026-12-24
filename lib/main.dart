@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
@@ -49,7 +50,10 @@ Future<void> main() async {
   final state = AppState(store, Repository(store));
 
   runApp(
-    ChangeNotifierProvider<AppState>.value(value: state, child: const MyTvApp()),
+    ChangeNotifierProvider<AppState>.value(
+      value: state,
+      child: const MyTvApp(),
+    ),
   );
 
   // Reads saved playlists and loads the last one. Deliberately not awaited so
@@ -60,9 +64,23 @@ Future<void> main() async {
 class MyTvApp extends StatelessWidget {
   const MyTvApp({super.key});
 
+  static final _navigator = GlobalKey<NavigatorState>();
+
+  static void _back() => _navigator.currentState?.maybePop();
+
+  /// Escape goes back a page, except while typing, where it only leaves the
+  /// field: a half-filled form should not vanish on one key.
+  static void _escape() {
+    final focused = FocusManager.instance.primaryFocus;
+    final typing =
+        focused?.context?.findAncestorWidgetOfExactType<EditableText>() != null;
+    typing ? focused!.unfocus() : _back();
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigator,
       title: AppInfo.name,
       debugShowCheckedModeBanner: false,
       theme: AppTheme.dark(),
@@ -72,8 +90,24 @@ class MyTvApp extends StatelessWidget {
       scrollBehavior: const _DragAnywhereScrollBehavior(),
       // Wrapped above the navigator so the title bar stays put across routes,
       // including the full-screen player.
-      builder: (context, child) =>
-          WindowChrome(child: child ?? const SizedBox.shrink()),
+      builder: (context, child) => WindowChrome(
+        // The ways a desktop goes back: Escape, and the side button of a
+        // mouse. The player answers Escape itself before it gets here.
+        child: CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.escape): _escape,
+            const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true):
+                _back,
+            const SingleActivator(LogicalKeyboardKey.browserBack): _back,
+          },
+          child: Listener(
+            onPointerDown: (event) {
+              if (event.buttons & kBackMouseButton != 0) _back();
+            },
+            child: child ?? const SizedBox.shrink(),
+          ),
+        ),
+      ),
     );
   }
 }

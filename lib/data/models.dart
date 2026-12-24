@@ -213,6 +213,7 @@ class MediaItem {
     this.logo,
     this.group,
     this.tvgId,
+    this.seriesId,
     this.httpHeaders = const {},
   });
 
@@ -228,6 +229,11 @@ class MediaItem {
   /// XMLTV channel id, used to match guide data.
   final String? tvgId;
 
+  /// For an [MediaKind.episode] only: the id of the series it belongs to.
+  /// Lets an episode opened on its own — from Recent, or a favourite — pull
+  /// its series back so next/previous walk the rest of the run.
+  final String? seriesId;
+
   /// Per-item headers (`User-Agent`, `Referer`) parsed from `#EXTVLCOPT`.
   final Map<String, String> httpHeaders;
 
@@ -240,6 +246,12 @@ class MediaItem {
 
   bool get isPlayable => url.isNotEmpty;
 
+  /// Whether a place in it is worth remembering. Films and episodes both run
+  /// from a beginning to an end; a live channel does not, and a series is a
+  /// folder.
+  bool get hasPosition =>
+      kind == MediaKind.movie || kind == MediaKind.episode;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
@@ -248,6 +260,7 @@ class MediaItem {
     'logo': logo,
     'group': group,
     'tvgId': tvgId,
+    if (seriesId != null) 'seriesId': seriesId,
     if (httpHeaders.isNotEmpty) 'httpHeaders': httpHeaders,
   };
 
@@ -263,6 +276,7 @@ class MediaItem {
       logo: json['logo'] as String?,
       group: json['group'] as String?,
       tvgId: json['tvgId'] as String?,
+      seriesId: json['seriesId'] as String?,
       httpHeaders:
           (json['httpHeaders'] as Map?)?.cast<String, String>() ?? const {},
     );
@@ -357,6 +371,35 @@ class SeriesSeason {
   final List<MediaItem> episodes;
 }
 
+/// What the provider knows about a film or a series beyond its name, shown
+/// before it is played. Any of it may be missing: panels fill these in from a
+/// public database, and plenty of titles were never matched.
+class MediaDetails {
+  const MediaDetails({
+    this.plot,
+    this.cover,
+    this.genre,
+    this.cast,
+    this.director,
+    this.year,
+    this.rating,
+    this.duration,
+  });
+
+  final String? plot;
+  final String? cover;
+  final String? genre;
+  final String? cast;
+  final String? director;
+  final String? year;
+
+  /// Out of ten.
+  final double? rating;
+
+  /// Films only; a series has one per episode.
+  final Duration? duration;
+}
+
 /// What a series expands into when it is opened.
 ///
 /// Fetched on demand rather than stored with the catalog: a panel with a few
@@ -366,14 +409,15 @@ class SeriesDetail {
   const SeriesDetail({
     required this.seriesId,
     required this.seasons,
-    this.plot,
-    this.cover,
+    this.about = const MediaDetails(),
   });
 
   final String seriesId;
   final List<SeriesSeason> seasons;
-  final String? plot;
-  final String? cover;
+  final MediaDetails about;
+
+  String? get plot => about.plot;
+  String? get cover => about.cover;
 
   bool get isEmpty => seasons.every((s) => s.episodes.isEmpty);
   int get episodeCount =>
@@ -649,8 +693,8 @@ class DownloadRecord {
   }
 }
 
-/// How far into a film the viewer got. Live channels have no meaningful
-/// position, so only [MediaKind.movie] items are tracked.
+/// How far into a film or an episode the viewer got. Live channels have no
+/// meaningful position; see [MediaItem.hasPosition].
 class WatchProgress {
   const WatchProgress({required this.position, required this.duration});
 

@@ -219,23 +219,29 @@ class XtreamClient {
       throw XtreamException('The panel reported: ${map['error']}');
     }
 
-    final info = (map['info'] as Map?)?.cast<String, dynamic>();
+    final seasons = map['seasons'];
     final seasonNames = <int, String>{
-      for (final row in (map['seasons'] as List?) ?? const [])
+      for (final row in seasons is List ? seasons : const [])
         if (row is Map)
-          ?_toInt(row['season_number']): _blankToNull(row['name'] as String?) ??
+          ?_toInt(row['season_number']): _text(row['name']) ??
               'Season ${_toInt(row['season_number']) ?? 1}',
     };
 
-    final grouped = <int, List<MediaItem>>{};
+    final grouped = <int, List<({int? number, MediaItem item})>>{};
     void take(Object? season, Object? rows) {
       if (rows is! List) return;
       final number = _toInt(season) ?? 1;
       for (final row in rows) {
         if (row is! Map) continue;
-        final episode = _episode(row.cast<String, dynamic>(), number);
+        final episode = _episode(
+          row.cast<String, dynamic>(),
+          number,
+          seriesItemId,
+        );
         if (episode != null) {
-          (grouped[number] ??= <MediaItem>[]).add(episode);
+          (grouped[number] ??= []).add(
+            (number: _toInt(row['episode_num']), item: episode),
+          );
         }
       }
     }
@@ -255,42 +261,91 @@ class XtreamClient {
     final numbers = grouped.keys.toList()..sort();
     return SeriesDetail(
       seriesId: seriesItemId,
-      plot: _blankToNull(info?['plot'] as String?),
-      cover: _blankToNull(info?['cover'] as String?),
+      about: _details(_asMap(map['info'])),
       seasons: [
         for (final number in numbers)
           SeriesSeason(
             number: number,
             name: seasonNames[number] ?? 'Season $number',
-            episodes: grouped[number]!
-              ..sort((a, b) => a.name.compareTo(b.name)),
+            episodes: _inOrder(grouped[number]!),
           ),
       ],
     );
   }
 
-  MediaItem? _episode(Map<String, dynamic> row, int season) {
+  /// By episode number, which is what "next" has to follow. Sorting on the
+  /// name put episode 100 before episode 11. Unnumbered ones go last.
+  static List<MediaItem> _inOrder(
+    List<({int? number, MediaItem item})> episodes,
+  ) {
+    episodes.sort((a, b) {
+      final byNumber = (a.number ?? 1 << 30).compareTo(b.number ?? 1 << 30);
+      return byNumber != 0 ? byNumber : a.item.name.compareTo(b.item.name);
+    });
+    return [for (final e in episodes) e.item];
+  }
+
+  /// What the panel knows about one film: plot, cast, year and the rest.
+  Future<MediaDetails> movieDetails(String movieItemId) async {
+    final data = await _call({
+      'action': 'get_vod_info',
+      'vod_id': movieItemId.split(':').last,
+    });
+    if (data is! Map) return const MediaDetails();
+    return _details(_asMap(data['info']));
+  }
+
+  /// Films and series describe themselves with the same fields under slightly
+  /// different names, and which name is used varies by panel as well.
+  static MediaDetails _details(Map<String, dynamic> info) {
+    final released =
+        _text(info['releasedate']) ??
+        _text(info['release_date']) ??
+        _text(info['releaseDate']) ??
+        _text(info['year']);
+    final rating = double.tryParse(_text(info['rating']) ?? '');
+    final seconds = _toInt(info['duration_secs']);
+    return MediaDetails(
+      plot: _text(info['plot']) ?? _text(info['description']),
+      cover:
+          _text(info['cover_big']) ??
+          _text(info['movie_image']) ??
+          _text(info['cover']),
+      genre: _text(info['genre']),
+      cast: _text(info['cast']) ?? _text(info['actors']),
+      director: _text(info['director']),
+      year: RegExp(r'(19|20)\d\d').firstMatch(released ?? '')?.group(0),
+      // An unrated title comes back as zero rather than as nothing.
+      rating: rating != null && rating > 0 && rating <= 10 ? rating : null,
+      duration: seconds != null && seconds > 0
+          ? Duration(seconds: seconds)
+          : null,
+    );
+  }
+
+  MediaItem? _episode(Map<String, dynamic> row, int season, String seriesItemId) {
     final id = _blankToNull(row['id']?.toString());
     if (id == null) return null;
     final number = _toInt(row['episode_num']);
-    final title = _blankToNull(row['title'] as String?);
-    final ext = _blankToNull(row['container_extension'] as String?) ?? 'mp4';
+    final title = _text(row['title']);
+    final ext = _text(row['container_extension']) ?? 'mp4';
     final label = switch ((number, title)) {
       (final n?, final t?) => '${_two(n)}. $t',
       (final n?, null) => 'Episode ${_two(n)}',
       (null, final t?) => t,
       _ => 'Episode $id',
     };
-    final info = (row['info'] as Map?)?.cast<String, dynamic>();
+    final info = _asMap(row['info']);
     return MediaItem(
       id: 'xt:episode:$id',
       name: label,
       url: '$origin/series/${_seg(username)}/${_seg(password)}/$id.$ext',
       kind: MediaKind.episode,
       logo:
-          _blankToNull(info?['movie_image'] as String?) ??
-          _blankToNull(row['cover'] as String?),
+          _text(info['movie_image']) ??
+          _text(row['cover']),
       group: 'Season $season',
+      seriesId: seriesItemId,
     );
   }
 
@@ -330,6 +385,18 @@ class XtreamClient {
     final v = value?.trim();
     return (v == null || v.isEmpty) ? null : v;
   }
+
+  /// A field as text whatever type the panel sent it as, or null when blank.
+  static String? _text(Object? value) => switch (value) {
+    String v => _blankToNull(v),
+    num v => '$v',
+    _ => null,
+  };
+
+  /// PHP panels send an empty *list* where an object with nothing in it was
+  /// meant, so a missing map has to be tolerated in that shape too.
+  static Map<String, dynamic> _asMap(Object? value) =>
+      value is Map ? value.cast<String, dynamic>() : const {};
 
   static int? _toInt(Object? value) => switch (value) {
     int v => v,
