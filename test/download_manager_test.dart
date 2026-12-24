@@ -117,6 +117,33 @@ void main() {
     manager.dispose();
   });
 
+  test('an episode is written to disk the same way a film is', () async {
+    const episode = MediaItem(
+      id: 'xt:episode:900',
+      name: 'A Series - S01E02',
+      url: 'http://example.com/series/u/p/900.mkv',
+      kind: MediaKind.episode,
+      seriesId: '77',
+    );
+    final manager = managerServing(payload);
+    await manager.load();
+    await manager.enqueue(episode, userAgent: 'Test/1.0');
+    await settle(manager);
+
+    expect(manager.recordFor(episode.id)?.state, DownloadState.completed);
+    final path = manager.localPathFor(episode.id);
+    expect(path, endsWith('.mkv'));
+    expect(await File(path!).readAsBytes(), payload);
+    manager.dispose();
+
+    // And it is still there, as an episode, the next time the app opens.
+    final reopened = managerServing(payload);
+    await reopened.load();
+    expect(reopened.localPathFor(episode.id), path);
+    expect(reopened.recordFor(episode.id)!.item.kind, MediaKind.episode);
+    reopened.dispose();
+  });
+
   test('live channels are refused — there is no end to download', () async {
     final manager = managerServing(payload);
     await manager.load();
